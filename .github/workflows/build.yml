@@ -20,23 +20,10 @@ jobs:
     - name: Checkout repo
       uses: actions/checkout@v4
 
-    - name: Run tests (optimized build)
+    - name: Run test suite (optimized + ASan/UBSan builds)
       run: |
-        g++ -O2 -std=c++17 -Wall -Wextra \
-          plugins/geometry_projection/source/aa_rasterizer.cpp \
-          tests/test_aa_rasterizer.cpp \
-          -I plugins/geometry_projection/source \
-          -o test_aa
-        ./test_aa
-
-    - name: Run tests (ASan + UBSan)
-      run: |
-        g++ -O1 -g -std=c++17 -fsanitize=address,undefined -fno-sanitize-recover=all \
-          plugins/geometry_projection/source/aa_rasterizer.cpp \
-          tests/test_aa_rasterizer.cpp \
-          -I plugins/geometry_projection/source \
-          -o test_aa_san
-        ./test_aa_san
+        cd tests
+        bash run_tests.sh
 
   build:
     name: Build plugin (Win64)
