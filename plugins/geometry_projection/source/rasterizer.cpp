@@ -1,139 +1,85 @@
-// Rasterizer implementation for Geometry Projector
+// Rasterizer implementation for Geometry Projector.
+//
+// This is a full rewrite of the previous integer scanline rasterizer.
+// The old implementation quantized UV coordinates to integer pixels
+// BEFORE rasterizing, computed span intersections with truncating integer
+// math and smoothed the result with a 2x2 box downsample. That combination
+// is what produced staircase edges, uneven holes (mispaired even-odd
+// intersections), "picket fence" line width oscillation and checkerboard
+// patterns on thin features.
+//
+// The new implementation keeps everything in floating point and renders
+// with exact-area analytic coverage (aa::Rasterizer, the same accumulation
+// technique as stb_truetype v2 / FreeType):
+//   - fills: contours batched per (owner, color) under the nonzero rule,
+//     so adjacent triangles and joined spline segments merge seamlessly;
+//   - closed splines: even-odd semantics (letter holes) are reproduced
+//     exactly by reorienting nested contours, then filled with the same
+//     exact-area engine;
+//   - thick lines: the stroke body is a quad built from the float segment,
+//     end caps are analytic N-gons / squares -- constant visual width at
+//     any angle, no per-step integer splats;
+//   - clip masks: rasterized themselves into per-pixel coverage buffers
+//     (union of mask polygons) and multiplied into the shape coverage,
+//     replacing the old per-pixel binary point-in-mask test;
+//   - UV-follow mode: the per-owner source is rendered into a
+//     premultiplied RGBA temp buffer with the same analytic engine, then
+//     sampled bilinearly through the UV->3D lookup table.
 
 #include "rasterizer.h"
-#include "c4d_basetag.h"
-#include "c4d_libs/lib_collider.h"
+
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <map>
 #include <tuple>
 
-// ==================== UV line clipping (Cohen-Sutherland) ====================
-// Clips a line segment to the [0..1] UV box so geometry outside the target
-// object's bounds does not draw a strip at the bitmap edge.
+// ==================== Emit callbacks ====================
 
-static const int CS_INSIDE = 0, CS_LEFT = 1, CS_RIGHT = 2, CS_BOTTOM = 4, CS_TOP = 8;
-
-static int CS_OutCode(Float u, Float v)
+namespace
 {
-    int code = CS_INSIDE;
-    if (u < 0.0) code |= CS_LEFT;
-    else if (u > 1.0) code |= CS_RIGHT;
-    if (v < 0.0) code |= CS_BOTTOM;
-    else if (v > 1.0) code |= CS_TOP;
-    return code;
+
+const Int32 kCapSegments = 48; // polygon segments for round caps
+
+struct FillEmitCtx
+{
+    Rasterizer*                self;
+    const std::vector<uint8_t>* mask;
+    Int32 r, g, b, alpha;
+};
+
+void FillEmitFn(void* vctx, int x, int y, int cov)
+{
+    FillEmitCtx* c = (FillEmitCtx*)vctx;
+    c->self->BlendPixel(x, y, c->r, c->g, c->b, cov, c->alpha, c->mask);
 }
 
-static bool CS_ClipLine(Float& u0, Float& v0, Float& u1, Float& v1)
+struct TempEmitCtx
 {
-    int code0 = CS_OutCode(u0, v0);
-    int code1 = CS_OutCode(u1, v1);
+    std::vector<uint8_t>* temp;
+    Int32 w, h, r, g, b, alpha;
+};
 
-    while (true)
-    {
-        if (!(code0 | code1)) return true;   // Both inside
-        if (code0 & code1)   return false;   // Both outside same region
-
-        Float u, v;
-        int codeOut = code0 ? code0 : code1;
-
-        if (codeOut & CS_TOP)
-        {
-            u = u0 + (u1 - u0) * (1.0 - v0) / (v1 - v0);
-            v = 1.0;
-        }
-        else if (codeOut & CS_BOTTOM)
-        {
-            u = u0 + (u1 - u0) * (0.0 - v0) / (v1 - v0);
-            v = 0.0;
-        }
-        else if (codeOut & CS_RIGHT)
-        {
-            v = v0 + (v1 - v0) * (1.0 - u0) / (u1 - u0);
-            u = 1.0;
-        }
-        else // CS_LEFT
-        {
-            v = v0 + (v1 - v0) * (0.0 - u0) / (u1 - u0);
-            u = 0.0;
-        }
-
-        if (codeOut == code0) { u0 = u; v0 = v; code0 = CS_OutCode(u0, v0); }
-        else                  { u1 = u; v1 = v; code1 = CS_OutCode(u1, v1); }
-    }
+void TempEmitFn(void* vctx, int x, int y, int cov)
+{
+    TempEmitCtx* c = (TempEmitCtx*)vctx;
+    Rasterizer::BlendTempPixel(*c->temp, c->w, c->h, x, y,
+                                c->r, c->g, c->b, cov, c->alpha);
 }
 
-// ==================== UV polygon clipping (Sutherland-Hodgman) ====================
-// Clips a polygon to the [0..1] UV box. Without this, a polygon entirely
-// outside the target bounds (e.g. a cube moved past the plane edge) still
-// produced a 1-pixel strip at the bitmap border, because ScanlineFill's HLine
-// clamped negative x coordinates to 0 and drew a single pixel there.
-
-using UVPoint = std::pair<Float, Float>;
-
-static void SH_ClipAgainstEdge(std::vector<UVPoint>& poly, Float u, Float v,
-                                int edge, Float bound)
+struct MaskEmitCtx
 {
-    std::vector<UVPoint> out;
-    if (poly.empty()) return;
-    Int32 n = (Int32)poly.size();
-    for (Int32 i = 0; i < n; i++)
-    {
-        UVPoint cur  = poly[i];
-        UVPoint prev = poly[(i - 1 + n) % n];
+    std::vector<uint8_t>* cov;
+    Int32 w, h;
+};
 
-        // 'inside' test depends on which edge we clip against
-        auto isInside = [&](const UVPoint& p) -> bool {
-            switch (edge)
-            {
-                case 0: return p.first  >= bound; // left (u >= 0)
-                case 1: return p.first  <= bound; // right (u <= 1)
-                case 2: return p.second >= bound; // bottom (v >= 0)
-                case 3: return p.second <= bound; // top (v <= 1)
-            }
-            return true;
-        };
-
-        bool curIn  = isInside(cur);
-        bool prevIn = isInside(prev);
-
-        if (curIn)
-        {
-            if (!prevIn)
-            {
-                // Entering: compute intersection
-                Float du = cur.first - prev.first;
-                Float dv = cur.second - prev.second;
-                Float t;
-                if (edge <= 1) t = (bound - prev.first)  / (du != 0.0 ? du : 1e-10);
-                else           t = (bound - prev.second) / (dv != 0.0 ? dv : 1e-10);
-                out.push_back({ prev.first  + t * du, prev.second + t * dv });
-            }
-            out.push_back(cur);
-        }
-        else if (prevIn)
-        {
-            // Leaving: compute intersection
-            Float du = cur.first - prev.first;
-            Float dv = cur.second - prev.second;
-            Float t;
-            if (edge <= 1) t = (bound - prev.first)  / (du != 0.0 ? du : 1e-10);
-            else           t = (bound - prev.second) / (dv != 0.0 ? dv : 1e-10);
-            out.push_back({ prev.first  + t * du, prev.second + t * dv });
-        }
-    }
-    poly = std::move(out);
+void MaskEmitFn(void* vctx, int x, int y, int cov)
+{
+    MaskEmitCtx* c = (MaskEmitCtx*)vctx;
+    (*c->cov)[(size_t)y * c->w + x] = (uint8_t)cov;
 }
 
-// Clip a UV polygon to [0..1] x [0..1]. Returns the clipped polygon (may be
-// empty if the input was entirely outside).
-static std::vector<UVPoint> SH_ClipPolygon(std::vector<UVPoint> poly)
-{
-    SH_ClipAgainstEdge(poly, 0, 0, 0, 0.0); // left:   u >= 0
-    SH_ClipAgainstEdge(poly, 0, 0, 1, 1.0); // right:  u <= 1
-    SH_ClipAgainstEdge(poly, 0, 0, 2, 0.0); // bottom: v >= 0
-    SH_ClipAgainstEdge(poly, 0, 0, 3, 1.0); // top:    v <= 1
-    return poly;
-}
+} // anonymous namespace
 
 // ==================== Entry point ====================
 
@@ -141,17 +87,17 @@ BaseBitmap* Rasterizer::Rasterize(const ProjectedGeometry& projected,
                                     const CollectedGeometry& collected,
                                     const ProjectionSettings& settings)
 {
-    // Supersampling: render at 2x resolution for smooth anti-aliased edges,
-    // then downsample in Flush(). This eliminates jagged "staircase" artifacts
-    // on diagonal lines and gives consistent line thickness at all angles.
+    (void)collected;
+
+    // Analytic exact-area coverage renders directly at the output
+    // resolution -- no supersampling buffer, no 2x2 box downsample.
     m_outW     = settings.previewResolution;
     m_outH     = settings.previewResolution;
-    m_width    = m_outW * m_ssFactor;
-    m_height   = m_outH * m_ssFactor;
+    m_width    = m_outW;
+    m_height   = m_outH;
+    m_ssFactor = 1;
     m_settings = settings;
 
-    // Convert global colors to 0-255 (used for background, and as fallback
-    // for polygon outlines which don't have per-object colors)
     m_bgR = ClampI((Int32)(settings.bgColor.x * 255.0), 0, 255);
     m_bgG = ClampI((Int32)(settings.bgColor.y * 255.0), 0, 255);
     m_bgB = ClampI((Int32)(settings.bgColor.z * 255.0), 0, 255);
@@ -159,24 +105,14 @@ BaseBitmap* Rasterizer::Rasterize(const ProjectedGeometry& projected,
     Int32 alpha = ClampI((Int32)(settings.opacity * 255.0), 0, 255);
 
     InitBuffers();
+    m_maskCoverage.clear();
 
     if (projected.points2d.empty())
         return Flush();
 
     Int32 ptCount = (Int32)projected.points2d.size();
 
-    // Convert UV points to pixel coordinates.
-    // Y is flipped: UV v=0 is at the bottom, bitmap y=0 is at the top.
-    std::vector<std::pair<Int32,Int32>> pixelPts;
-    pixelPts.reserve(ptCount);
-    for (Int32 i = 0; i < ptCount; i++)
-    {
-        Float u = projected.points2d[i].first;
-        Float v = projected.points2d[i].second;
-        pixelPts.push_back({ UtoX(u), VtoY(1.0 - v) });
-    }
-
-    // Helper: convert a Vector color to 0-255 RGB
+    // Helper: convert a Vector color to 0-255 RGB (same rounding as before)
     auto to255 = [](const Vector& c) -> std::tuple<Int32,Int32,Int32> {
         return std::make_tuple(
             ClampI((Int32)(c.x * 255.0), 0, 255),
@@ -185,82 +121,49 @@ BaseBitmap* Rasterizer::Rasterize(const ProjectedGeometry& projected,
         );
     };
 
-    // 1. Fill polygons. An object can override the global Draw Fill setting
-    // via its ProjectionSettingsTag (poly.fillOverride). When overridden and
-    // poly.fill is true, fill even if global drawFill is false; when overridden
-    // and false, skip even if global drawFill is true.
+    // An object can override the global Draw Fill setting via its
+    // ProjectionSettingsTag (poly.fillOverride).
     auto shouldFill = [&](const CollectedPolygon& p) -> bool {
         if (p.fillOverride) return p.fill;
         return settings.drawFill;
     };
 
-    // Clip mask check: returns true if (u,v) is inside the owner's clip mask
-    // (or if the owner has no clip mask).
-    auto pointInMask = [&](BaseObject* owner, Float u, Float v) -> bool {
-        auto it = projected.clipMasks.find(owner);
-        if (it == projected.clipMasks.end()) return true; // no mask = visible
-        const auto& mask = it->second;
-        for (const auto& poly : mask)
+    aa::Rasterizer aaRast;
+
+    // Rasterize one batch of contours (one owner + one color) in a single
+    // exact-area pass. Batching is what makes adjacent triangles and joined
+    // strokes seamless: shared edges cancel exactly in the winding sum.
+    auto fillContours = [&](std::vector<std::vector<aa::Vec2>>& contours,
+                             BaseObject* owner, Int32 r, Int32 g, Int32 b,
+                             bool evenOdd)
+    {
+        if (contours.empty()) return;
+        const std::vector<uint8_t>* mask = EnsureMaskCoverage(projected, owner);
+        if (evenOdd)
+            aa::NormalizeEvenOddToNonzero(contours);
+        aaRast.Reset(m_width, m_height);
+        for (auto& c : contours)
         {
-            Int32 n = (Int32)poly.size();
-            if (n < 3) continue;
-            bool inside = false;
-            for (Int32 i = 0, j = n - 1; i < n; j = i++)
-            {
-                Float xi = poly[i].first,  yi = poly[i].second;
-                Float xj = poly[j].first,  yj = poly[j].second;
-                if (((yi > v) != (yj > v)) &&
-                    (u < (xj - xi) * (v - yi) / ((yj - yi) != 0.0 ? (yj - yi) : 1e-10) + xi))
-                    inside = !inside;
-            }
-            if (inside) return true;
+            if (c.size() < 3) continue;
+            // For fills/strokes (evenOdd == false) force positive winding so
+            // overlapping contours form a union; for even-odd groups the
+            // orientations were just normalized deliberately (holes kept).
+            aaRast.AddContour(c, !evenOdd);
         }
-        return false;
+        FillEmitCtx ctx;
+        ctx.self  = this;
+        ctx.mask  = mask;
+        ctx.r = r; ctx.g = g; ctx.b = b; ctx.alpha = alpha;
+        aaRast.Rasterize(&FillEmitFn, &ctx);
     };
 
-    // Masked scanline fill: only fill pixels inside the owner's clip mask
-    auto maskedScanlineFill = [&](const std::vector<std::pair<Int32,Int32>>& corners,
-                                   Int32 r, Int32 g, Int32 b, Int32 a,
-                                   BaseObject* owner) {
-        if (corners.size() < 3) return;
-        Int32 n = (Int32)corners.size();
-        Int32 minY = corners[0].second, maxY = corners[0].second;
-        for (Int32 i = 1; i < n; i++) {
-            if (corners[i].second < minY) minY = corners[i].second;
-            if (corners[i].second > maxY) maxY = corners[i].second;
-        }
-        minY = ClampI(minY, 0, m_height - 1);
-        maxY = ClampI(maxY, 0, m_height - 1);
-        for (Int32 y = minY; y <= maxY; y++) {
-            std::vector<Int32> xs;
-            for (Int32 i = 0; i < n; i++) {
-                Int32 j = (i + 1) % n;
-                Int32 ay = corners[i].second, by = corners[j].second;
-                Int32 ax = corners[i].first,  bx = corners[j].first;
-                if ((ay <= y && by > y) || (by <= y && ay > y)) {
-                    Int32 x = ax + (Int32)((Float)(y - ay) * (Float)(bx - ax) / (Float)(by - ay));
-                    xs.push_back(x);
-                }
-            }
-            std::sort(xs.begin(), xs.end());
-            for (size_t k = 0; k + 1 < xs.size(); k += 2) {
-                Int32 x0 = ClampI(xs[k], 0, m_width - 1);
-                Int32 x1 = ClampI(xs[k + 1], 0, m_width - 1);
-                for (Int32 x = x0; x <= x1; x++) {
-                    // Convert pixel (x,y) back to UV and check mask
-                    Float u = (Float)x / (Float)(m_width - 1);
-                    Float v = 1.0 - (Float)y / (Float)(m_height - 1);
-                    if (pointInMask(owner, u, v)) {
-                        Int32 idx = y * m_width + x;
-                        m_rgb[idx * 3 + 0] = (uint8_t)r;
-                        m_rgb[idx * 3 + 1] = (uint8_t)g;
-                        m_rgb[idx * 3 + 2] = (uint8_t)b;
-                        m_alpha[idx] = (uint8_t)a;
-                    }
-                }
-            }
-        }
+    // ---- 1. Polygon fills, batched per (owner, color) ----
+    struct FillGroup
+    {
+        std::vector<std::vector<aa::Vec2>> contours;
+        Int32 r = 255, g = 255, b = 255;
     };
+    std::map<std::pair<BaseObject*, Int32>, FillGroup> fillGroups;
 
     for (const auto& poly : projected.polygons)
     {
@@ -268,170 +171,70 @@ BaseBitmap* Rasterizer::Rasterize(const ProjectedGeometry& projected,
         if (!shouldFill(poly)) continue;
         auto [r, g, b] = to255(poly.color);
 
-        // Build UV polygon and clip to [0..1] so fills outside the target
-        // bounds don't leave a 1-pixel strip at the bitmap edge.
-        std::vector<UVPoint> uvPoly;
-        uvPoly.reserve(poly.indices.size());
+        std::vector<aa::Vec2> contour;
+        contour.reserve(poly.indices.size());
         for (Int32 idx : poly.indices)
         {
-            if (idx >= 0 && idx < ptCount)
-                uvPoly.push_back(projected.points2d[idx]);
+            if (idx < 0 || idx >= ptCount) continue;
+            Float u = projected.points2d[idx].first;
+            Float v = projected.points2d[idx].second;
+            contour.push_back({ UtoFX(u), VtoFY(v) });
         }
-        uvPoly = SH_ClipPolygon(std::move(uvPoly));
-        if (uvPoly.size() < 3) continue;
+        if (contour.size() < 3) continue;
 
-        std::vector<std::pair<Int32,Int32>> corners;
-        corners.reserve(uvPoly.size());
-        for (const auto& uv : uvPoly)
-            corners.push_back({ UtoX(uv.first), VtoY(1.0 - uv.second) });
-        // Use masked fill if the owner has a clip mask, plain fill otherwise
-        if (projected.clipMasks.find(poly.ownerObj) != projected.clipMasks.end())
-            maskedScanlineFill(corners, r, g, b, alpha, poly.ownerObj);
-        else
-            ScanlineFill(corners, r, g, b, alpha);
+        Int32 colorKey = (r << 16) | (g << 8) | b;
+        FillGroup& grp = fillGroups[std::make_pair(poly.ownerObj, colorKey)];
+        if (grp.contours.empty()) { grp.r = r; grp.g = g; grp.b = b; }
+        grp.contours.push_back(std::move(contour));
     }
 
-    // Fill closed splines using EVEN-ODD rule across all contours of the same
-    // owner. This correctly handles nested contours (e.g. letter 'o' has an
-    // outer outline and an inner hole — even-odd fill leaves the hole empty).
-    // Group closed_splines by owner, then fill all contours together.
+    for (auto& kv : fillGroups)
+        fillContours(kv.second.contours, kv.first.first,
+                      kv.second.r, kv.second.g, kv.second.b, false);
+
+    // ---- 2. Closed splines: even-odd fill across all contours of one
+    //         owner (letter 'o' outer outline + inner hole). ----
+    struct SplineGroup
     {
-        // Group by owner
-        std::map<BaseObject*, std::vector<const CollectedPolygon*>> byOwner;
-        for (const auto& sp : projected.closedSplines)
+        std::vector<std::vector<aa::Vec2>> contours;
+        Int32 r = 255, g = 255, b = 255;
+    };
+    std::map<BaseObject*, SplineGroup> splineGroups;
+
+    for (const auto& sp : projected.closedSplines)
+    {
+        if ((Int32)sp.indices.size() < 3) continue;
+        if (!shouldFill(sp)) continue;
+
+        SplineGroup& grp = splineGroups[sp.ownerObj];
+        if (grp.contours.empty())
         {
-            if ((Int32)sp.indices.size() < 3) continue;
-            if (!shouldFill(sp)) continue;
-            byOwner[sp.ownerObj].push_back(&sp);
+            auto [r, g, b] = to255(sp.color);
+            grp.r = r; grp.g = g; grp.b = b;
         }
-
-        // Multi-contour scanline fill (even-odd rule)
-        auto scanlineFillMulti = [&](const std::vector<std::vector<std::pair<Int32,Int32>>>& contours,
-                                      Int32 r, Int32 g, Int32 b, Int32 a) {
-            if (contours.empty()) return;
-            // Find global Y range
-            Int32 minY = m_height, maxY = -1;
-            for (const auto& c : contours)
-                for (const auto& p : c) {
-                    if (p.second < minY) minY = p.second;
-                    if (p.second > maxY) maxY = p.second;
-                }
-            if (minY > maxY) return;
-            minY = ClampI(minY, 0, m_height - 1);
-            maxY = ClampI(maxY, 0, m_height - 1);
-
-            for (Int32 y = minY; y <= maxY; y++) {
-                std::vector<Int32> xs;
-                for (const auto& c : contours) {
-                    Int32 n = (Int32)c.size();
-                    for (Int32 i = 0; i < n; i++) {
-                        Int32 j = (i + 1) % n;
-                        Int32 ay = c[i].second, by = c[j].second;
-                        Int32 ax = c[i].first,  bx = c[j].first;
-                        if ((ay <= y && by > y) || (by <= y && ay > y))
-                            xs.push_back(ax + (Int32)((Float)(y - ay) * (Float)(bx - ax) / (Float)(by - ay)));
-                    }
-                }
-                std::sort(xs.begin(), xs.end());
-                for (size_t k = 0; k + 1 < xs.size(); k += 2) {
-                    Int32 x0 = ClampI(xs[k], 0, m_width - 1);
-                    Int32 x1 = ClampI(xs[k + 1], 0, m_width - 1);
-                    for (Int32 x = x0; x <= x1; x++) {
-                        Int32 idx = y * m_width + x;
-                        m_rgb[idx * 3 + 0] = (uint8_t)r;
-                        m_rgb[idx * 3 + 1] = (uint8_t)g;
-                        m_rgb[idx * 3 + 2] = (uint8_t)b;
-                        m_alpha[idx] = (uint8_t)a;
-                    }
-                }
-            }
-        };
-
-        // Masked multi-contour fill (with clip mask check per pixel)
-        auto maskedScanlineFillMulti = [&](const std::vector<std::vector<std::pair<Int32,Int32>>>& contours,
-                                            Int32 r, Int32 g, Int32 b, Int32 a,
-                                            BaseObject* owner) {
-            if (contours.empty()) return;
-            Int32 minY = m_height, maxY = -1;
-            for (const auto& c : contours)
-                for (const auto& p : c) {
-                    if (p.second < minY) minY = p.second;
-                    if (p.second > maxY) maxY = p.second;
-                }
-            if (minY > maxY) return;
-            minY = ClampI(minY, 0, m_height - 1);
-            maxY = ClampI(maxY, 0, m_height - 1);
-
-            for (Int32 y = minY; y <= maxY; y++) {
-                std::vector<Int32> xs;
-                for (const auto& c : contours) {
-                    Int32 n = (Int32)c.size();
-                    for (Int32 i = 0; i < n; i++) {
-                        Int32 j = (i + 1) % n;
-                        Int32 ay = c[i].second, by = c[j].second;
-                        Int32 ax = c[i].first,  bx = c[j].first;
-                        if ((ay <= y && by > y) || (by <= y && ay > y))
-                            xs.push_back(ax + (Int32)((Float)(y - ay) * (Float)(bx - ax) / (Float)(by - ay)));
-                    }
-                }
-                std::sort(xs.begin(), xs.end());
-                for (size_t k = 0; k + 1 < xs.size(); k += 2) {
-                    Int32 x0 = ClampI(xs[k], 0, m_width - 1);
-                    Int32 x1 = ClampI(xs[k + 1], 0, m_width - 1);
-                    for (Int32 x = x0; x <= x1; x++) {
-                        Float u = (Float)x / (Float)(m_width - 1);
-                        Float v = 1.0 - (Float)y / (Float)(m_height - 1);
-                        if (pointInMask(owner, u, v)) {
-                            Int32 idx = y * m_width + x;
-                            m_rgb[idx * 3 + 0] = (uint8_t)r;
-                            m_rgb[idx * 3 + 1] = (uint8_t)g;
-                            m_rgb[idx * 3 + 2] = (uint8_t)b;
-                            m_alpha[idx] = (uint8_t)a;
-                        }
-                    }
-                }
-            }
-        };
-
-        for (const auto& [owner, contours] : byOwner)
+        std::vector<aa::Vec2> contour;
+        contour.reserve(sp.indices.size());
+        for (Int32 idx : sp.indices)
         {
-            auto [r, g, b] = to255(contours[0]->color);
-            // Build pixel-space contour lists
-            std::vector<std::vector<std::pair<Int32,Int32>>> pixelContours;
-            for (const auto* sp : contours)
-            {
-                std::vector<UVPoint> uvPoly;
-                uvPoly.reserve(sp->indices.size());
-                for (Int32 idx : sp->indices) {
-                    if (idx >= 0 && idx < ptCount)
-                        uvPoly.push_back(projected.points2d[idx]);
-                }
-                uvPoly = SH_ClipPolygon(std::move(uvPoly));
-                if (uvPoly.size() < 3) continue;
-                std::vector<std::pair<Int32,Int32>> corners;
-                corners.reserve(uvPoly.size());
-                for (const auto& uv : uvPoly)
-                    corners.push_back({ UtoX(uv.first), VtoY(1.0 - uv.second) });
-                pixelContours.push_back(std::move(corners));
-            }
-            if (pixelContours.empty()) continue;
-            if (projected.clipMasks.find(owner) != projected.clipMasks.end())
-                maskedScanlineFillMulti(pixelContours, r, g, b, alpha, owner);
-            else
-                scanlineFillMulti(pixelContours, r, g, b, alpha);
+            if (idx < 0 || idx >= ptCount) continue;
+            Float u = projected.points2d[idx].first;
+            Float v = projected.points2d[idx].second;
+            contour.push_back({ UtoFX(u), VtoFY(v) });
         }
+        if (contour.size() < 3) continue;
+        grp.contours.push_back(std::move(contour));
     }
 
-    // 2. Draw edges. Two modes:
-    //   - drawOutline = false (silhouette mode): draw only BOUNDARY edges
-    //     (polygon edges belonging to exactly 1 polygon) + spline segments.
-    //     This gives a clean outline without internal mesh lines.
-    //   - drawOutline = true (all-edges mode): draw ALL polygon edges +
-    //     spline segments. Useful for wireframe-style effects.
-    // Boundary edges are computed by counting how many polygons share each
-    // edge (sorted vertex pair). Edges with count == 1 are boundary.
+    for (auto& kv : splineGroups)
+        fillContours(kv.second.contours, kv.first,
+                      kv.second.r, kv.second.g, kv.second.b, true);
+
+    // ---- 3. Edges / strokes ----
+    // Two modes (unchanged from the old implementation):
+    //   - drawOutline = false (silhouette): only BOUNDARY polygon edges
+    //     (belonging to exactly 1 polygon) + spline segments;
+    //   - drawOutline = true: all polygon edges + spline segments.
     {
-        // Build edge -> polygon count map from projected polygons.
         std::map<std::pair<Int32,Int32>, Int32> edgePolyCount;
         for (const auto& poly : projected.polygons)
         {
@@ -445,7 +248,6 @@ BaseBitmap* Rasterizer::Rasterize(const ProjectedGeometry& projected,
             }
         }
 
-        // Count connections per point (for cap decision).
         std::map<Int32, Int32> pointConnections;
         for (const auto& line : projected.lines)
         {
@@ -453,106 +255,76 @@ BaseBitmap* Rasterizer::Rasterize(const ProjectedGeometry& projected,
             pointConnections[line.v1]++;
         }
 
+        struct LineGroup
+        {
+            std::vector<std::vector<aa::Vec2>> contours;
+            Int32 r = 255, g = 255, b = 255;
+        };
+        std::map<std::pair<BaseObject*, Int32>, LineGroup> lineGroups;
+
         for (const auto& line : projected.lines)
         {
             Int32 ia = line.v0;
             Int32 ib = line.v1;
             if (ia < 0 || ia >= ptCount || ib < 0 || ib >= ptCount) continue;
 
-            // Determine if this line should be drawn in the current mode.
             bool drawThisLine = false;
             if (line.isSpline)
             {
-                // Spline outlines: draw when drawOutline is on, OR when fill
-                // is off (so the silhouette is always visible in outline mode).
-                // When fill is on and outline is off, only the fill shows.
                 drawThisLine = settings.drawOutline || !settings.drawFill;
-                // But if this owner has fill override with fill=true, and
-                // outline is off, still don't draw the outline
-                auto fillIt = std::find_if(projected.closedSplines.begin(), projected.closedSplines.end(),
+                auto fillIt = std::find_if(projected.closedSplines.begin(),
+                    projected.closedSplines.end(),
                     [&](const CollectedPolygon& p) { return p.ownerObj == line.ownerObj; });
-                if (fillIt != projected.closedSplines.end() && fillIt->fillOverride && fillIt->fill && !settings.drawOutline)
+                if (fillIt != projected.closedSplines.end() && fillIt->fillOverride &&
+                    fillIt->fill && !settings.drawOutline)
                     drawThisLine = false;
             }
             else if (line.isPolygonEdge)
             {
-                // Polygon edge: check if it's a boundary edge.
                 auto key = (ia < ib) ? std::make_pair(ia, ib) : std::make_pair(ib, ia);
                 Int32 cnt = edgePolyCount[key];
                 if (settings.drawOutline)
-                {
-                    // All-edges mode: draw all polygon edges.
                     drawThisLine = true;
-                }
                 else
-                {
-                    // Silhouette mode: draw only boundary edges (cnt == 1).
                     drawThisLine = (cnt <= 1);
-                }
             }
             else
             {
-                // Non-polygon, non-spline line: always draw (shouldn't happen).
                 drawThisLine = true;
             }
 
             if (!drawThisLine) continue;
 
-            // UV-clip the line to [0..1] to avoid edge strips
+            auto [r, g, b] = to255(line.color);
+            Float thick = settings.ScaleLineWidth(line.thickness, m_outW);
+
+            bool capA = (pointConnections[ia] == 1) || line.isSpline;
+            bool capB = (pointConnections[ib] == 1) || line.isSpline;
+
             Float u0 = projected.points2d[ia].first;
             Float v0 = projected.points2d[ia].second;
             Float u1 = projected.points2d[ib].first;
             Float v1 = projected.points2d[ib].second;
-            if (!CS_ClipLine(u0, v0, u1, v1)) continue;
 
-            // Clip mask: if the line's owner has a clip mask, check if the
-            // line's midpoint is inside the mask. If not, skip the whole line.
-            // (Per-pixel clipping of thick lines is complex; midpoint test is
-            // a reasonable approximation for typical use cases.)
-            auto maskIt = projected.clipMasks.find(line.ownerObj);
-            if (maskIt != projected.clipMasks.end())
-            {
-                Float midU = (u0 + u1) * 0.5;
-                Float midV = (v0 + v1) * 0.5;
-                bool inside = false;
-                for (const auto& poly : maskIt->second)
-                {
-                    Int32 pn = (Int32)poly.size();
-                    if (pn < 3) continue;
-                    bool in = false;
-                    for (Int32 i = 0, j = pn - 1; i < pn; j = i++)
-                    {
-                        Float xi = poly[i].first,  yi = poly[i].second;
-                        Float xj = poly[j].first,  yj = poly[j].second;
-                        if (((yi > midV) != (yj > midV)) &&
-                            (midU < (xj - xi) * (midV - yi) / ((yj - yi) != 0.0 ? (yj - yi) : 1e-10) + xi))
-                            in = !in;
-                    }
-                    if (in) { inside = true; break; }
-                }
-                if (!inside) continue;
-            }
+            Int32 colorKey = (r << 16) | (g << 8) | b;
+            LineGroup& grp = lineGroups[std::make_pair(line.ownerObj, colorKey)];
+            if (grp.contours.empty()) { grp.r = r; grp.g = g; grp.b = b; }
 
-            auto [r, g, b] = to255(line.color);
-            Float thick = settings.ScaleLineWidth(line.thickness, m_width);
-
-            // Caps: round caps at endpoints (connection count == 1).
-            // For spline segments, caps at every vertex to fill corner gaps.
-            bool capA = (pointConnections[ia] == 1) || line.isSpline;
-            bool capB = (pointConnections[ib] == 1) || line.isSpline;
-
-            DrawThickLine(UtoX(u0), VtoY(1.0 - v0),
-                           UtoX(u1), VtoY(1.0 - v1),
-                           r, g, b, alpha, thick, capA, capB);
+            AppendThickSegmentContour(UtoFX(u0), VtoFY(v0),
+                                       UtoFX(u1), VtoFY(v1),
+                                       thick, settings.lineCapStyle,
+                                       capA, capB, grp.contours);
         }
+
+        for (auto& kv : lineGroups)
+            fillContours(kv.second.contours, kv.first.first,
+                          kv.second.r, kv.second.g, kv.second.b, false);
     }
 
     return Flush();
 }
 
-
-
-// ==================== UV Follow (Approach A: UV→3D lookup + orthographic source) ====================
+// ==================== UV Follow (Approach A) ====================
 
 BaseBitmap* Rasterizer::RasterizeUVFollowApproachA(const CollectedGeometry& collected,
                                                      const ProjectionSettings& settings,
@@ -562,10 +334,12 @@ BaseBitmap* Rasterizer::RasterizeUVFollowApproachA(const CollectedGeometry& coll
 {
     m_outW     = settings.previewResolution;
     m_outH     = settings.previewResolution;
-    m_width    = m_outW * m_ssFactor;
-    m_height   = m_outH * m_ssFactor;
+    m_width    = m_outW;
+    m_height   = m_outH;
+    m_ssFactor = 1;
     m_settings = settings;
     InitBuffers();
+    m_maskCoverage.clear();
 
     if (uvFollowLookup.empty() || lookupResolution <= 0) return Flush();
 
@@ -573,14 +347,7 @@ BaseBitmap* Rasterizer::RasterizeUVFollowApproachA(const CollectedGeometry& coll
     if (ptCount == 0) return Flush();
 
     // Group points and geometry by owner for per-object projection
-    // Each owner can have its own direction source (per-object decals)
     std::map<BaseObject*, std::vector<Int32>> ownerPoints;
-    for (size_t i = 0; i < collected.points.size(); i++)
-    {
-        // Find owner by checking lines/polygons that reference this point
-        // For simplicity, build owner→points from closed_splines + polygons
-    }
-    // Build owner→point indices from all geometry
     for (const auto& line : collected.lines)
     {
         ownerPoints[line.ownerObj].push_back(line.v0);
@@ -593,25 +360,23 @@ BaseBitmap* Rasterizer::RasterizeUVFollowApproachA(const CollectedGeometry& coll
         for (Int32 idx : sp.indices)
             ownerPoints[sp.ownerObj].push_back(idx);
 
-    // Deduplicate
     for (auto& [owner, pts] : ownerPoints)
     {
         std::sort(pts.begin(), pts.end());
         pts.erase(std::unique(pts.begin(), pts.end()), pts.end());
     }
 
-    // Helper: compute per-owner projection basis
-    auto computeBasis = [&](BaseObject* owner, Vector& center, Vector& fwd, Vector& right, Vector& up) -> bool {
+    // Per-owner projection basis
+    auto computeBasis = [&](BaseObject* owner, Vector& center, Vector& fwd,
+                             Vector& right, Vector& up) -> bool {
         auto it = ownerPoints.find(owner);
         if (it == ownerPoints.end() || it->second.empty()) return false;
 
-        // Compute center
         center = Vector(0);
         for (Int32 idx : it->second)
             center += collected.points[idx];
         center /= (Float)it->second.size();
 
-        // Direction: from dirSource (if set) to target center, else from center to target
         Vector dirOrigin = center;
         auto dsIt = dirSources.find(owner);
         if (dsIt != dirSources.end() && dsIt->second)
@@ -631,7 +396,6 @@ BaseBitmap* Rasterizer::RasterizeUVFollowApproachA(const CollectedGeometry& coll
         return true;
     };
 
-    // For each owner, render source onto temp bitmap and sample UV lookup
     Int32 tw = m_width, th = m_height;
     Int32 alpha = ClampI((Int32)(settings.opacity * 255.0), 0, 255);
     auto to255v = [](const Vector& c) -> std::tuple<Int32,Int32,Int32> {
@@ -640,12 +404,14 @@ BaseBitmap* Rasterizer::RasterizeUVFollowApproachA(const CollectedGeometry& coll
                                 ClampI((Int32)(c.z * 255.0), 0, 255));
     };
 
+    aa::Rasterizer aaRast;
+
     for (const auto& [owner, ptIndices] : ownerPoints)
     {
         Vector center, fwd, right, up;
         if (!computeBasis(owner, center, fwd, right, up)) continue;
 
-        // Source bounds on the plane
+        // Source bounds on the owner's projection plane (+5% padding)
         Float srcMinX =  std::numeric_limits<Float>::max();
         Float srcMinY =  std::numeric_limits<Float>::max();
         Float srcMaxX = -std::numeric_limits<Float>::max();
@@ -669,235 +435,260 @@ BaseBitmap* Rasterizer::RasterizeUVFollowApproachA(const CollectedGeometry& coll
         if (rangeX < 1e-6) rangeX = 1.0;
         if (rangeY < 1e-6) rangeY = 1.0;
 
-        // Temp bitmap for this owner
+        // Plane coordinate -> temp buffer coordinate (continuous, pixel-area
+        // convention: pixel i covers [i, i+1)).
+        auto toTempFX = [&](Float px) -> Float {
+            return (px - srcMinX) / rangeX * (Float)tw;
+        };
+        auto toTempFY = [&](Float py) -> Float {
+            return (Float)th - (py - srcMinY) / rangeY * (Float)th;
+        };
+
+        // Premultiplied RGBA temp bitmap for this owner (analytic AA:
+        // edge pixels carry partial alpha instead of binary filled flags).
         std::vector<uint8_t> tempRgba((size_t)tw * th * 4, 0);
-        std::vector<uint8_t> tempFilled((size_t)tw * th, 0);
 
-        auto toPlane = [&](const Vector& wp, Float& px, Float& py) {
-            Vector d = wp - center;
-            px = Dot(d, right);
-            py = Dot(d, up);
-        };
-        auto toTempX = [&](Float px) -> Int32 {
-            return (Int32)((px - srcMinX) / rangeX * (tw - 1) + 0.5);
-        };
-        auto toTempY = [&](Float py) -> Int32 {
-            return (Int32)((py - srcMinY) / rangeY * (th - 1) + 0.5);
-        };
-        auto setTempPixel = [&](Int32 tx, Int32 ty, Int32 r, Int32 g, Int32 b, Int32 a) {
-            if (tx < 0 || tx >= tw || ty < 0 || ty >= th) return;
-            size_t idx = (size_t)ty * tw + tx;
-            tempRgba[idx * 4 + 0] = (uint8_t)r;
-            tempRgba[idx * 4 + 1] = (uint8_t)g;
-            tempRgba[idx * 4 + 2] = (uint8_t)b;
-            tempRgba[idx * 4 + 3] = (uint8_t)a;
-            tempFilled[idx] = 1;
+        auto fillIntoTemp = [&](std::vector<std::vector<aa::Vec2>>& contours,
+                                 Int32 r, Int32 g, Int32 b, bool evenOdd)
+        {
+            if (contours.empty()) return;
+            if (evenOdd)
+                aa::NormalizeEvenOddToNonzero(contours);
+            aaRast.Reset(tw, th);
+            for (auto& c : contours)
+            {
+                if (c.size() < 3) continue;
+                aaRast.AddContour(c, !evenOdd);
+            }
+            TempEmitCtx ctx;
+            ctx.temp = &tempRgba;
+            ctx.w = tw; ctx.h = th;
+            ctx.r = r; ctx.g = g; ctx.b = b; ctx.alpha = alpha;
+            aaRast.Rasterize(&TempEmitFn, &ctx);
         };
 
-        // Fill polygons
         auto shouldFill = [&](const CollectedPolygon& p) -> bool {
             if (p.fillOverride) return p.fill;
             return settings.drawFill;
         };
-        auto fillTempPoly = [&](const std::vector<std::pair<Int32,Int32>>& corners,
-                                 Int32 r, Int32 g, Int32 b, Int32 a) {
-            if (corners.size() < 3) return;
-            Int32 n = (Int32)corners.size();
-            Int32 minY = corners[0].second, maxY = corners[0].second;
-            for (Int32 i = 1; i < n; i++) {
-                if (corners[i].second < minY) minY = corners[i].second;
-                if (corners[i].second > maxY) maxY = corners[i].second;
-            }
-            minY = ClampI(minY, 0, th - 1);
-            maxY = ClampI(maxY, 0, th - 1);
-            for (Int32 y = minY; y <= maxY; y++) {
-                std::vector<Int32> xs;
-                for (Int32 i = 0; i < n; i++) {
-                    Int32 j = (i + 1) % n;
-                    Int32 ay = corners[i].second, by = corners[j].second;
-                    Int32 ax = corners[i].first,  bx = corners[j].first;
-                    if ((ay <= y && by > y) || (by <= y && ay > y))
-                        xs.push_back(ax + (Int32)((Float)(y - ay) * (Float)(bx - ax) / (Float)(by - ay)));
-                }
-                std::sort(xs.begin(), xs.end());
-                for (size_t k = 0; k + 1 < xs.size(); k += 2) {
-                    Int32 x0 = ClampI(xs[k], 0, tw - 1);
-                    Int32 x1 = ClampI(xs[k+1], 0, tw - 1);
-                    for (Int32 x = x0; x <= x1; x++)
-                        setTempPixel(x, y, r, g, b, a);
-                }
-            }
-        };
 
-        // Fill polygons for this owner
-        for (const auto& poly : collected.polygons) {
+        // Polygons, batched per color
+        struct ColorGroup { std::vector<std::vector<aa::Vec2>> contours; Int32 r=255,g=255,b=255; };
+        std::map<Int32, ColorGroup> polyGroups;
+        for (const auto& poly : collected.polygons)
+        {
             if (poly.ownerObj != owner) continue;
             if ((Int32)poly.indices.size() < 3 || !shouldFill(poly)) continue;
             auto [r, g, b] = to255v(poly.color);
-            std::vector<std::pair<Int32,Int32>> corners;
-            for (Int32 idx : poly.indices) {
+            std::vector<aa::Vec2> contour;
+            for (Int32 idx : poly.indices)
+            {
                 if (idx < 0 || idx >= ptCount) continue;
-                Float px, py; toPlane(collected.points[idx], px, py);
-                corners.push_back({toTempX(px), toTempY(py)});
+                Vector d = collected.points[idx] - center;
+                contour.push_back({ toTempFX(Dot(d, right)), toTempFY(Dot(d, up)) });
             }
-            fillTempPoly(corners, r, g, b, alpha);
+            if (contour.size() < 3) continue;
+            Int32 key = (r << 16) | (g << 8) | b;
+            ColorGroup& grp = polyGroups[key];
+            if (grp.contours.empty()) { grp.r = r; grp.g = g; grp.b = b; }
+            grp.contours.push_back(std::move(contour));
         }
+        for (auto& kv : polyGroups)
+            fillIntoTemp(kv.second.contours, kv.second.r, kv.second.g, kv.second.b, false);
 
-        // Fill closed splines with even-odd (group by owner — all same owner here)
+        // Closed splines: even-odd per owner (holes)
         {
-            std::vector<const CollectedPolygon*> contours;
-            for (const auto& sp : collected.closed_splines) {
+            std::map<Int32, ColorGroup> splineBatches;
+            for (const auto& sp : collected.closed_splines)
+            {
                 if (sp.ownerObj != owner) continue;
                 if ((Int32)sp.indices.size() < 3 || !shouldFill(sp)) continue;
-                contours.push_back(&sp);
-            }
-            if (!contours.empty()) {
-                auto [r, g, b] = to255v(contours[0]->color);
-                std::vector<std::vector<std::pair<Int32,Int32>>> pixelContours;
-                for (const auto* sp : contours) {
-                    std::vector<std::pair<Int32,Int32>> corners;
-                    for (Int32 idx : sp->indices) {
-                        if (idx < 0 || idx >= ptCount) continue;
-                        Float px, py; toPlane(collected.points[idx], px, py);
-                        corners.push_back({toTempX(px), toTempY(py)});
-                    }
-                    if (corners.size() >= 3) pixelContours.push_back(std::move(corners));
+                auto [r, g, b] = to255v(sp.color);
+                std::vector<aa::Vec2> contour;
+                for (Int32 idx : sp.indices)
+                {
+                    if (idx < 0 || idx >= ptCount) continue;
+                    Vector d = collected.points[idx] - center;
+                    contour.push_back({ toTempFX(Dot(d, right)), toTempFY(Dot(d, up)) });
                 }
-                // Multi-contour even-odd fill
-                if (!pixelContours.empty()) {
-                    Int32 minY = th, maxY = -1;
-                    for (const auto& c : pixelContours)
-                        for (const auto& p : c) {
-                            if (p.second < minY) minY = p.second;
-                            if (p.second > maxY) maxY = p.second;
-                        }
-                    if (minY <= maxY) {
-                        minY = ClampI(minY, 0, th - 1);
-                        maxY = ClampI(maxY, 0, th - 1);
-                        for (Int32 y = minY; y <= maxY; y++) {
-                            std::vector<Int32> xs;
-                            for (const auto& c : pixelContours) {
-                                Int32 n = (Int32)c.size();
-                                for (Int32 i = 0; i < n; i++) {
-                                    Int32 j = (i + 1) % n;
-                                    Int32 ay = c[i].second, by = c[j].second;
-                                    Int32 ax = c[i].first,  bx = c[j].first;
-                                    if ((ay <= y && by > y) || (by <= y && ay > y))
-                                        xs.push_back(ax + (Int32)((Float)(y - ay) * (Float)(bx - ax) / (Float)(by - ay)));
-                                }
-                            }
-                            std::sort(xs.begin(), xs.end());
-                            for (size_t k = 0; k + 1 < xs.size(); k += 2) {
-                                Int32 x0 = ClampI(xs[k], 0, tw - 1);
-                                Int32 x1 = ClampI(xs[k+1], 0, tw - 1);
-                                for (Int32 x = x0; x <= x1; x++)
-                                    setTempPixel(x, y, r, g, b, alpha);
-                            }
-                        }
-                    }
-                }
+                if (contour.size() < 3) continue;
+                Int32 key = (r << 16) | (g << 8) | b;
+                ColorGroup& grp = splineBatches[key];
+                if (grp.contours.empty()) { grp.r = r; grp.g = g; grp.b = b; }
+                grp.contours.push_back(std::move(contour));
             }
+            for (auto& kv : splineBatches)
+                fillIntoTemp(kv.second.contours, kv.second.r, kv.second.g, kv.second.b, true);
         }
 
-        // Draw edges for this owner
+        // Strokes: body quads + analytic caps, batched per color
         std::map<std::pair<Int32,Int32>, Int32> edgePolyCount;
-        for (const auto& poly : collected.polygons) {
+        for (const auto& poly : collected.polygons)
+        {
             if (poly.ownerObj != owner) continue;
             Int32 n = (Int32)poly.indices.size();
-            for (Int32 i = 0; i < n; i++) {
-                Int32 a = poly.indices[i], b = poly.indices[(i+1)%n];
+            for (Int32 i = 0; i < n; i++)
+            {
+                Int32 a = poly.indices[i], b = poly.indices[(i + 1) % n];
                 auto key = (a < b) ? std::make_pair(a, b) : std::make_pair(b, a);
                 edgePolyCount[key]++;
             }
         }
-        for (const auto& line : collected.lines) {
+        std::map<Int32, Int32> pointConnections;
+        for (const auto& line : collected.lines)
+        {
+            pointConnections[line.v0]++;
+            pointConnections[line.v1]++;
+        }
+
+        std::map<Int32, ColorGroup> lineBatches;
+        for (const auto& line : collected.lines)
+        {
             if (line.ownerObj != owner) continue;
             Int32 ia = line.v0, ib = line.v1;
             if (ia < 0 || ia >= ptCount || ib < 0 || ib >= ptCount) continue;
             bool drawIt = false;
-            if (line.isSpline) {
+            if (line.isSpline)
                 drawIt = settings.drawOutline || !settings.drawFill;
-            }
-            else if (line.isPolygonEdge) {
+            else if (line.isPolygonEdge)
+            {
                 auto key = (ia < ib) ? std::make_pair(ia, ib) : std::make_pair(ib, ia);
                 Int32 cnt = edgePolyCount[key];
                 drawIt = settings.drawOutline ? true : (cnt <= 1);
-            } else drawIt = true;
+            }
+            else drawIt = true;
             if (!drawIt) continue;
 
-            Float px0, py0, px1, py1;
-            toPlane(collected.points[ia], px0, py0);
-            toPlane(collected.points[ib], px1, py1);
-            Int32 tx0 = toTempX(px0), ty0 = toTempY(py0);
-            Int32 tx1 = toTempX(px1), ty1 = toTempY(py1);
             auto [r, g, b] = to255v(line.color);
-            Float thick = settings.ScaleLineWidth(line.thickness, m_width);
-            Int32 half = (Int32)(thick * 0.5 + 0.5);
-            if (half < 0) half = 0;
-            Int32 dx = Abs(tx1 - tx0), dy = Abs(ty1 - ty0);
-            Int32 sx = (tx0 < tx1) ? 1 : -1, sy = (ty0 < ty1) ? 1 : -1;
-            Int32 err = dx - dy, cx = tx0, cy = ty0;
-            while (true) {
-                for (Int32 oy = -half; oy <= half; oy++)
-                    for (Int32 ox = -half; ox <= half; ox++)
-                        setTempPixel(cx + ox, cy + oy, r, g, b, alpha);
-                if (cx == tx1 && cy == ty1) break;
-                Int32 e2 = 2 * err;
-                if (e2 > -dy) { err -= dy; cx += sx; }
-                if (e2 <  dx) { err += dx; cy += sy; }
-            }
+            // NOTE: scale to the OUTPUT resolution (the old code scaled to
+            // the supersampled width, making UV-follow strokes half as thick
+            // as the regular projection path).
+            Float thick = settings.ScaleLineWidth(line.thickness, m_outW);
+            bool capA = (pointConnections[ia] == 1) || line.isSpline;
+            bool capB = (pointConnections[ib] == 1) || line.isSpline;
+
+            Vector d0 = collected.points[ia] - center;
+            Vector d1 = collected.points[ib] - center;
+            Float x0 = toTempFX(Dot(d0, right)), y0 = toTempFY(Dot(d0, up));
+            Float x1 = toTempFX(Dot(d1, right)), y1 = toTempFY(Dot(d1, up));
+
+            Int32 key = (r << 16) | (g << 8) | b;
+            ColorGroup& grp = lineBatches[key];
+            if (grp.contours.empty()) { grp.r = r; grp.g = g; grp.b = b; }
+            AppendThickSegmentContour(x0, y0, x1, y1, thick,
+                                       settings.lineCapStyle, capA, capB,
+                                       grp.contours);
         }
+        for (auto& kv : lineBatches)
+            fillIntoTemp(kv.second.contours, kv.second.r, kv.second.g, kv.second.b, false);
 
-        // Stage 2: sample UV lookup for this owner
-        for (Int32 fy = 0; fy < m_height; fy++) {
-            for (Int32 fx = 0; fx < m_width; fx++) {
-                // Check if this pixel already has content from another owner
+        // Stage 2: sample the UV lookup and composite the owner's temp
+        // buffer onto the output with bilinear filtering.
+        for (Int32 fy = 0; fy < m_height; fy++)
+        {
+            for (Int32 fx = 0; fx < m_width; fx++)
+            {
                 size_t fidx = (size_t)fy * m_width + fx;
-                if (m_alpha[fidx] > 0) continue; // already filled
 
-                Int32 lx = (Int32)((Float)fx / (Float)(m_width - 1) * (Float)(lookupResolution - 1) + 0.5);
-                Int32 ly = (Int32)((1.0 - (Float)fy / (Float)(m_height - 1)) * (Float)(lookupResolution - 1) + 0.5);
-                if (lx < 0 || lx >= lookupResolution || ly < 0 || ly >= lookupResolution) continue;
+                // Owner priority: fully-covered pixels of an earlier owner
+                // win (same as before). The threshold-based test keeps edge
+                // pixels (partial alpha) open for later owners so adjacent
+                // objects do not leave background seams between them.
+                if (m_alpha[fidx] >= 200) continue;
+
+                Int32 lx = (Int32)(((Float)fx + 0.5) / (Float)m_width * (Float)lookupResolution);
+                Int32 ly = (Int32)((1.0 - ((Float)fy + 0.5) / (Float)m_height) * (Float)lookupResolution);
+                lx = ClampI(lx, 0, lookupResolution - 1);
+                ly = ClampI(ly, 0, lookupResolution - 1);
 
                 size_t lidx = (size_t)ly * lookupResolution + lx;
                 if (lidx >= uvFollowLookup.size()) continue;
 
                 Vector worldPos = uvFollowLookup[lidx];
-                if (worldPos.x > 1e29) continue;
+                if (worldPos.x > 1e29) continue; // UV gap (pole etc.)
 
-                // Backface culling: only sample UV pixels that face the
-                // direction source. fwd points from dirSource → target center.
-                // A point faces the source if Dot(point - targetCenter, fwd) < 0
-                // (it's on the opposite side of fwd, facing back toward source).
-                // This prevents the silhouette from appearing on the back side
-                // of cylinders/toruses.
+                // Backface culling: skip UV pixels that face away from the
+                // direction source (prevents silhouettes on cylinder backs).
                 Float facing = Dot(worldPos - settings.targetBoundsCenter, fwd);
-                if (facing > 0.0) continue; // back side — skip
+                if (facing > 0.0) continue;
 
-                // Project onto THIS owner's source plane
+                // Project the world position onto this owner's source plane
                 Vector d = worldPos - center;
                 Float planeX = Dot(d, right);
                 Float planeY = Dot(d, up);
+                Float txf = toTempFX(planeX);
+                Float tyf = toTempFY(planeY);
 
-                Int32 tx = (Int32)((planeX - srcMinX) / rangeX * (tw - 1) + 0.5);
-                Int32 ty = (Int32)((planeY - srcMinY) / rangeY * (th - 1) + 0.5);
-                if (tx < 0 || tx >= tw || ty < 0 || ty >= th) continue;
+                // Bilinear sample of the premultiplied temp buffer.
+                Int32 tx0 = (Int32)std::floor(txf);
+                Int32 ty0 = (Int32)std::floor(tyf);
+                Float fracX = txf - (Float)tx0;
+                Float fracY = tyf - (Float)ty0;
 
-                size_t tidx = (size_t)ty * tw + tx;
-                if (!tempFilled[tidx]) continue;
+                Float pr = 0, pg = 0, pb = 0, pa = 0;
+                for (Int32 sy = 0; sy < 2; sy++)
+                {
+                    for (Int32 sx = 0; sx < 2; sx++)
+                    {
+                        Int32 tx = tx0 + sx;
+                        Int32 ty = ty0 + sy;
+                        if (tx < 0 || tx >= tw || ty < 0 || ty >= th) continue;
+                        Float w = ((sx == 0) ? (1.0f - fracX) : fracX) *
+                                  ((sy == 0) ? (1.0f - fracY) : fracY);
+                        if (w <= 0.0f) continue;
+                        size_t tidx = (size_t)ty * tw + tx;
+                        pr += w * tempRgba[tidx * 4 + 0];
+                        pg += w * tempRgba[tidx * 4 + 1];
+                        pb += w * tempRgba[tidx * 4 + 2];
+                        pa += w * tempRgba[tidx * 4 + 3];
+                    }
+                }
 
-                m_rgb[fidx * 3 + 0] = tempRgba[tidx * 4 + 0];
-                m_rgb[fidx * 3 + 1] = tempRgba[tidx * 4 + 1];
-                m_rgb[fidx * 3 + 2] = tempRgba[tidx * 4 + 2];
-                m_alpha[fidx] = tempRgba[tidx * 4 + 3];
+                Int32 srcA = (Int32)(pa + 0.5f);
+                if (srcA <= 0) continue;
+                srcA = ClampI(srcA, 0, 255);
+
+                Int32 dstA = m_alpha[fidx];
+                Int32 outA = srcA + (dstA * (255 - srcA) + 127) / 255;
+                outA = ClampI(outA, 0, 255);
+
+                if (m_settings.useAlpha)
+                {
+                    // Straight-alpha export: convert the premultiplied
+                    // sample back to straight color while compositing.
+                    if (dstA == 0)
+                    {
+                        m_rgb[fidx * 3 + 0] = (uint8_t)ClampI((Int32)(pr * 255.0f / (Float)srcA + 0.5f), 0, 255);
+                        m_rgb[fidx * 3 + 1] = (uint8_t)ClampI((Int32)(pg * 255.0f / (Float)srcA + 0.5f), 0, 255);
+                        m_rgb[fidx * 3 + 2] = (uint8_t)ClampI((Int32)(pb * 255.0f / (Float)srcA + 0.5f), 0, 255);
+                    }
+                    else
+                    {
+                        Int32 prD = (Int32)((Int32)m_rgb[fidx * 3 + 0] * dstA);
+                        Int32 pgD = (Int32)((Int32)m_rgb[fidx * 3 + 1] * dstA);
+                        Int32 pbD = (Int32)((Int32)m_rgb[fidx * 3 + 2] * dstA);
+                        Int32 poR = (Int32)(pr + 0.5f) + (prD * (255 - srcA) + 127) / 255;
+                        Int32 poG = (Int32)(pg + 0.5f) + (pgD * (255 - srcA) + 127) / 255;
+                        Int32 poB = (Int32)(pb + 0.5f) + (pbD * (255 - srcA) + 127) / 255;
+                        m_rgb[fidx * 3 + 0] = (uint8_t)ClampI((poR * 255 + outA / 2) / outA, 0, 255);
+                        m_rgb[fidx * 3 + 1] = (uint8_t)ClampI((poG * 255 + outA / 2) / outA, 0, 255);
+                        m_rgb[fidx * 3 + 2] = (uint8_t)ClampI((poB * 255 + outA / 2) / outA, 0, 255);
+                    }
+                }
+                else
+                {
+                    // Composite over the opaque background color.
+                    m_rgb[fidx * 3 + 0] = (uint8_t)ClampI((Int32)(pr + 0.5f) + ((Int32)m_rgb[fidx * 3 + 0] * (255 - srcA) + 127) / 255, 0, 255);
+                    m_rgb[fidx * 3 + 1] = (uint8_t)ClampI((Int32)(pg + 0.5f) + ((Int32)m_rgb[fidx * 3 + 1] * (255 - srcA) + 127) / 255, 0, 255);
+                    m_rgb[fidx * 3 + 2] = (uint8_t)ClampI((Int32)(pb + 0.5f) + ((Int32)m_rgb[fidx * 3 + 2] * (255 - srcA) + 127) / 255, 0, 255);
+                }
+                m_alpha[fidx] = (uint8_t)outA;
             }
         }
     }
 
     return Flush();
 }
-
-
 
 // ==================== Buffers ====================
 
@@ -913,208 +704,235 @@ void Rasterizer::InitBuffers()
         m_rgb[i * 3 + 1] = (uint8_t)m_bgG;
         m_rgb[i * 3 + 2] = (uint8_t)m_bgB;
     }
-    // m_alpha starts at 0 (transparent background); foreground pixels set it to 'alpha'
+    // m_alpha starts at 0 (transparent background); foreground pixels
+    // accumulate their (coverage-weighted) alpha on top.
 }
 
-void Rasterizer::SetPixel(Int32 x, Int32 y, Int32 r, Int32 g, Int32 b, Int32 a)
+// ==================== UV -> pixel contours ====================
+
+void Rasterizer::UvPolyToPixelContour(const std::vector<std::pair<Float,Float>>& uvPoly,
+                                        std::vector<aa::Vec2>& out) const
 {
-    if (x < 0 || x >= m_width || y < 0 || y >= m_height)
-        return;
+    out.clear();
+    out.reserve(uvPoly.size());
+    for (const auto& uv : uvPoly)
+        out.push_back({ UtoFX(uv.first), VtoFY(uv.second) });
+}
+
+// ==================== Clip masks ====================
+
+const std::vector<uint8_t>* Rasterizer::EnsureMaskCoverage(
+    const ProjectedGeometry& projected, BaseObject* owner)
+{
+    auto it = projected.clipMasks.find(owner);
+    if (it == projected.clipMasks.end()) return nullptr; // no mask = visible
+
+    auto found = m_maskCoverage.find(owner);
+    if (found != m_maskCoverage.end()) return &found->second;
+
+    // Rasterize the union of the owner's mask polygons into a coverage
+    // buffer with the same analytic engine (mask edges are anti-aliased
+    // too, which removes the hard 1-pixel mask staircase of the old
+    // per-pixel point-in-mask test).
+    std::vector<std::vector<aa::Vec2>> contours;
+    contours.reserve(it->second.size());
+    for (const auto& poly : it->second)
+    {
+        if (poly.size() < 3) continue;
+        std::vector<aa::Vec2> c;
+        UvPolyToPixelContour(poly, c);
+        if (c.size() >= 3) contours.push_back(std::move(c));
+    }
+
+    std::vector<uint8_t> cov((size_t)m_width * m_height, 0);
+    if (!contours.empty())
+    {
+        aa::NormalizeEvenOddToNonzero(contours); // union semantics
+        aa::Rasterizer rst;
+        rst.Reset(m_width, m_height);
+        for (auto& c : contours)
+            rst.AddContour(c, false); // orientations are deliberate now
+        MaskEmitCtx ctx;
+        ctx.cov = &cov;
+        ctx.w = m_width;
+        ctx.h = m_height;
+        rst.Rasterize(&MaskEmitFn, &ctx);
+    }
+
+    auto ins = m_maskCoverage.emplace(owner, std::move(cov));
+    return &ins.first->second;
+}
+
+// ==================== Compositing ====================
+
+void Rasterizer::BlendPixel(Int32 x, Int32 y, Int32 r, Int32 g, Int32 b,
+                             Int32 coverage, Int32 alpha255,
+                             const std::vector<uint8_t>* maskCov)
+{
+    if (x < 0 || x >= m_width || y < 0 || y >= m_height) return;
+    if (coverage <= 0) return;
+
+    Int32 cov = coverage;
+    if (maskCov)
+    {
+        Int32 m = (*maskCov)[(size_t)y * m_width + x];
+        if (m <= 0) return;
+        cov = (cov * m + 127) / 255;
+        if (cov <= 0) return;
+    }
+
+    Int32 alpha = (cov * alpha255 + 127) / 255;
+    if (alpha <= 0) return;
+    alpha = ClampI(alpha, 0, 255);
+
     Int32 idx = y * m_width + x;
-    m_rgb[idx * 3 + 0] = (uint8_t)r;
-    m_rgb[idx * 3 + 1] = (uint8_t)g;
-    m_rgb[idx * 3 + 2] = (uint8_t)b;
-    m_alpha[idx]        = (uint8_t)a;
-}
+    Int32 dstA = m_alpha[idx];
+    Int32 outA = alpha + (dstA * (255 - alpha) + 127) / 255;
+    outA = ClampI(outA, 0, 255);
 
-void Rasterizer::HLine(Int32 y, Int32 x0, Int32 x1, Int32 r, Int32 g, Int32 b, Int32 a)
-{
-    if (y < 0 || y >= m_height) return;
-    if (x0 > x1) { Int32 tmp = x0; x0 = x1; x1 = tmp; }
-    x0 = ClampI(x0, 0, m_width - 1);
-    x1 = ClampI(x1, 0, m_width - 1);
-
-    Int32 base = y * m_width;
-    for (Int32 x = x0; x <= x1; x++)
+    if (m_settings.useAlpha)
     {
-        m_rgb[(base + x) * 3 + 0] = (uint8_t)r;
-        m_rgb[(base + x) * 3 + 1] = (uint8_t)g;
-        m_rgb[(base + x) * 3 + 2] = (uint8_t)b;
-        m_alpha[base + x]          = (uint8_t)a;
-    }
-}
-
-// ==================== Scanline fill ====================
-
-void Rasterizer::ScanlineFill(const std::vector<std::pair<Int32,Int32>>& corners,
-                                Int32 r, Int32 g, Int32 b, Int32 alpha)
-{
-    Int32 n = (Int32)corners.size();
-    if (n < 3) return;
-
-    Int32 minY = corners[0].second;
-    Int32 maxY = corners[0].second;
-    for (Int32 i = 1; i < n; i++)
-    {
-        if (corners[i].second < minY) minY = corners[i].second;
-        if (corners[i].second > maxY) maxY = corners[i].second;
-    }
-    minY = ClampI(minY, 0, m_height - 1);
-    maxY = ClampI(maxY, 0, m_height - 1);
-
-    for (Int32 y = minY; y <= maxY; y++)
-    {
-        std::vector<Int32> xs;
-
-        for (Int32 i = 0; i < n; i++)
+        // Straight-alpha compositing: edge pixels keep the pure shape color
+        // (no background fringing), partial coverage goes into the alpha.
+        if (dstA == 0)
         {
-            Int32 j  = (i + 1) % n;
-            Int32 ay = corners[i].second;
-            Int32 by = corners[j].second;
-            Int32 ax = corners[i].first;
-            Int32 bx = corners[j].first;
-
-            if ((ay <= y && by > y) || (by <= y && ay > y))
-            {
-                Int32 x = ax + (Int32)((Float)(y - ay) * (Float)(bx - ax) / (Float)(by - ay));
-                xs.push_back(x);
-            }
+            m_rgb[idx * 3 + 0] = (uint8_t)r;
+            m_rgb[idx * 3 + 1] = (uint8_t)g;
+            m_rgb[idx * 3 + 2] = (uint8_t)b;
         }
-
-        std::sort(xs.begin(), xs.end());
-        for (Int32 k = 0; k + 1 < (Int32)xs.size(); k += 2)
-            HLine(y, xs[k], xs[k + 1], r, g, b, alpha);
+        else
+        {
+            Int32 dr = m_rgb[idx * 3 + 0];
+            Int32 dg = m_rgb[idx * 3 + 1];
+            Int32 db = m_rgb[idx * 3 + 2];
+            Int32 poR = r * alpha + (dr * dstA * (255 - alpha) + 127) / 255;
+            Int32 poG = g * alpha + (dg * dstA * (255 - alpha) + 127) / 255;
+            Int32 poB = b * alpha + (db * dstA * (255 - alpha) + 127) / 255;
+            m_rgb[idx * 3 + 0] = (uint8_t)ClampI((poR * 255 + outA / 2) / outA, 0, 255);
+            m_rgb[idx * 3 + 1] = (uint8_t)ClampI((poG * 255 + outA / 2) / outA, 0, 255);
+            m_rgb[idx * 3 + 2] = (uint8_t)ClampI((poB * 255 + outA / 2) / outA, 0, 255);
+        }
     }
+    else
+    {
+        // Composite over the opaque background color.
+        Int32 dr = m_rgb[idx * 3 + 0];
+        Int32 dg = m_rgb[idx * 3 + 1];
+        Int32 db = m_rgb[idx * 3 + 2];
+        m_rgb[idx * 3 + 0] = (uint8_t)ClampI((r * alpha + dr * (255 - alpha) + 127) / 255, 0, 255);
+        m_rgb[idx * 3 + 1] = (uint8_t)ClampI((g * alpha + dg * (255 - alpha) + 127) / 255, 0, 255);
+        m_rgb[idx * 3 + 2] = (uint8_t)ClampI((b * alpha + db * (255 - alpha) + 127) / 255, 0, 255);
+    }
+
+    m_alpha[idx] = (uint8_t)outA;
 }
 
-// ==================== Lines ====================
-
-void Rasterizer::DrawLineBresenham(Int32 x0, Int32 y0, Int32 x1, Int32 y1,
-                                     Int32 r, Int32 g, Int32 b, Int32 alpha)
+void Rasterizer::BlendTempPixel(std::vector<uint8_t>& tempRgba, Int32 width,
+                                 Int32 height, Int32 x, Int32 y,
+                                 Int32 r, Int32 g, Int32 b,
+                                 Int32 coverage, Int32 alpha255)
 {
-    Int32 dx = Abs(x1 - x0);
-    Int32 dy = Abs(y1 - y0);
-    Int32 sx = (x0 < x1) ? 1 : -1;
-    Int32 sy = (y0 < y1) ? 1 : -1;
-    Int32 err = dx - dy;
+    if (x < 0 || x >= width || y < 0 || y >= height) return;
+    if (coverage <= 0) return;
 
-    while (true)
-    {
-        SetPixel(x0, y0, r, g, b, alpha);
-        if (x0 == x1 && y0 == y1) break;
-        Int32 e2 = 2 * err;
-        if (e2 > -dy) { err -= dy; x0 += sx; }
-        if (e2 <  dx) { err += dx; y0 += sy; }
-    }
+    Int32 alpha = (coverage * alpha255 + 127) / 255;
+    if (alpha <= 0) return;
+    alpha = ClampI(alpha, 0, 255);
+
+    size_t idx = ((size_t)y * width + x) * 4;
+    Int32 dstA = tempRgba[idx + 3];
+    Int32 outA = alpha + (dstA * (255 - alpha) + 127) / 255;
+    outA = ClampI(outA, 0, 255);
+
+    // Premultiplied src-over.
+    tempRgba[idx + 0] = (uint8_t)ClampI((r * alpha * 255 + tempRgba[idx + 0] * (255 - alpha) + 127) / 255, 0, 255);
+    tempRgba[idx + 1] = (uint8_t)ClampI((g * alpha * 255 + tempRgba[idx + 1] * (255 - alpha) + 127) / 255, 0, 255);
+    tempRgba[idx + 2] = (uint8_t)ClampI((b * alpha * 255 + tempRgba[idx + 2] * (255 - alpha) + 127) / 255, 0, 255);
+    tempRgba[idx + 3] = (uint8_t)outA;
 }
 
-void Rasterizer::DrawThickLine(Int32 x0, Int32 y0, Int32 x1, Int32 y1,
-                                 Int32 r, Int32 g, Int32 b, Int32 alpha,
-                                 Float thickness,
-                                 bool drawStartCap, bool drawEndCap)
-{
-    if (thickness <= 1.0)
-    {
-        DrawLineBresenham(x0, y0, x1, y1, r, g, b, alpha);
-        return;
-    }
+// ==================== Thick segments ====================
 
-    Float dx  = (Float)(x1 - x0);
-    Float dy  = (Float)(y1 - y0);
+static void AppendRoundCapContour(Float cx, Float cy, Float radius,
+                                   std::vector<std::vector<aa::Vec2>>& out)
+{
+    if (radius <= 1e-6) return;
+    std::vector<aa::Vec2> circ;
+    circ.reserve(kCapSegments);
+    for (Int32 i = 0; i < kCapSegments; i++)
+    {
+        Float a = (Float)(2.0 * 3.14159265358979323 * i / kCapSegments);
+        circ.push_back({ cx + radius * std::cos(a), cy + radius * std::sin(a) });
+    }
+    out.push_back(std::move(circ));
+}
+
+static void AppendSquareCapContour(Float cx, Float cy, Float half,
+                                    std::vector<std::vector<aa::Vec2>>& out)
+{
+    if (half <= 1e-6) return;
+    std::vector<aa::Vec2> sq = {
+        { cx - half, cy - half }, { cx + half, cy - half },
+        { cx + half, cy + half }, { cx - half, cy + half }
+    };
+    out.push_back(std::move(sq));
+}
+
+void Rasterizer::AppendThickSegmentContour(Float x0, Float y0, Float x1, Float y1,
+                                            Float thickness, Int32 capStyle,
+                                            bool capStart, bool capEnd,
+                                            std::vector<std::vector<aa::Vec2>>& out) const
+{
+    Float half = thickness * 0.5;
+    Float dx = x1 - x0;
+    Float dy = y1 - y0;
     Float len = Sqrt(dx * dx + dy * dy);
 
-    if (len < 1e-6)
+    if (len < 1e-9)
     {
-        // Degenerate (zero-length) line -- draw a single cap
-        DrawCap(x0, y0, (Int32)(thickness * 0.5 + 0.5), r, g, b, alpha);
-        return;
-    }
-
-    Float half = thickness * 0.5;
-    // Unit perpendicular to the line
-    Float nx = -dy / len;
-    Float ny =  dx / len;
-
-    // Four corners of the line body
-    Int32 ax = x0 + (Int32)(nx * half + 0.5);
-    Int32 ay = y0 + (Int32)(ny * half + 0.5);
-    Int32 bx = x0 - (Int32)(nx * half + 0.5);
-    Int32 by = y0 - (Int32)(ny * half + 0.5);
-    Int32 cx = x1 - (Int32)(nx * half + 0.5);
-    Int32 cy = y1 - (Int32)(ny * half + 0.5);
-    Int32 dx2= x1 + (Int32)(nx * half + 0.5);
-    Int32 dy2= y1 + (Int32)(ny * half + 0.5);
-
-    FillConvexQuad(ax, ay, bx, by, cx, cy, dx2, dy2, r, g, b, alpha);
-
-    Int32 capRadius = (Int32)(half + 0.5);
-    if (drawStartCap) DrawCap(x0, y0, capRadius, r, g, b, alpha);
-    if (drawEndCap)   DrawCap(x1, y1, capRadius, r, g, b, alpha);
-}
-
-void Rasterizer::FillConvexQuad(Int32 ax, Int32 ay, Int32 bx, Int32 by,
-                                  Int32 cx, Int32 cy, Int32 dx, Int32 dy,
-                                  Int32 r, Int32 g, Int32 b, Int32 alpha)
-{
-    std::vector<std::pair<Int32,Int32>> quad = {{ax,ay},{bx,by},{cx,cy},{dx,dy}};
-    ScanlineFill(quad, r, g, b, alpha);
-}
-
-// ==================== Caps ====================
-
-void Rasterizer::DrawCap(Int32 cx, Int32 cy, Int32 radius,
-                           Int32 r, Int32 g, Int32 b, Int32 alpha)
-{
-    if (m_settings.lineCapStyle == 1)  // LINE_CAP_SQUARE
-        DrawFilledSquare(cx, cy, radius, r, g, b, alpha);
-    else
-        DrawFilledCircle(cx, cy, radius, r, g, b, alpha);
-}
-
-void Rasterizer::DrawFilledCircle(Int32 cx, Int32 cy, Int32 radius,
-                                    Int32 r, Int32 g, Int32 b, Int32 alpha)
-{
-    if (radius <= 0)
-    {
-        SetPixel(cx, cy, r, g, b, alpha);
-        return;
-    }
-
-    // Midpoint circle algorithm filling horizontal spans
-    Int32 x = radius;
-    Int32 y = 0;
-    Int32 err = 0;
-
-    while (x >= y)
-    {
-        HLine(cy + y, cx - x, cx + x, r, g, b, alpha);
-        HLine(cy - y, cx - x, cx + x, r, g, b, alpha);
-        HLine(cy + x, cx - y, cx + y, r, g, b, alpha);
-        HLine(cy - x, cx - y, cx + y, r, g, b, alpha);
-
-        y++;
-        err += 1 + 2 * y;
-        if (2 * (err - x) + 1 > 0)
+        // Degenerate (zero-length) segment: draw the cap only.
+        if (capStart)
         {
-            x--;
-            err += 1 - 2 * x;
+            if (capStyle == 1) AppendSquareCapContour(x0, y0, half, out);
+            else               AppendRoundCapContour(x0, y0, half, out);
         }
+        return;
     }
-}
 
-void Rasterizer::DrawFilledSquare(Int32 cx, Int32 cy, Int32 half,
-                                    Int32 r, Int32 g, Int32 b, Int32 alpha)
-{
-    for (Int32 y = cy - half; y <= cy + half; y++)
-        HLine(y, cx - half, cx + half, r, g, b, alpha);
+    if (half > 1e-6)
+    {
+        // Stroke body: the exact quad around the float segment. Constant
+        // visual width at any angle -- no integer splats, no Bresenham.
+        Float nx = -dy / len;
+        Float ny =  dx / len;
+        std::vector<aa::Vec2> quad = {
+            { x0 + nx * half, y0 + ny * half },
+            { x1 + nx * half, y1 + ny * half },
+            { x1 - nx * half, y1 - ny * half },
+            { x0 - nx * half, y0 - ny * half }
+        };
+        out.push_back(std::move(quad));
+    }
+
+    if (capStart)
+    {
+        if (capStyle == 1) AppendSquareCapContour(x0, y0, half, out);
+        else               AppendRoundCapContour(x0, y0, half, out);
+    }
+    if (capEnd)
+    {
+        if (capStyle == 1) AppendSquareCapContour(x1, y1, half, out);
+        else               AppendRoundCapContour(x1, y1, half, out);
+    }
 }
 
 // ==================== Flush ====================
 
 BaseBitmap* Rasterizer::Flush()
 {
-    // If supersampling was used (m_outW < m_width), downsample by averaging
-    // m_ssFactor×m_ssFactor blocks. This gives smooth anti-aliased edges.
+    // The generic downsample path is kept for future supersampling modes;
+    // with m_ssFactor == 1 it is a direct copy of the (already
+    // anti-aliased) buffers.
     Int32 outW = (m_outW > 0) ? m_outW : m_width;
     Int32 outH = (m_outH > 0) ? m_outH : m_height;
 
@@ -1128,7 +946,6 @@ BaseBitmap* Rasterizer::Flush()
         return nullptr;
     }
 
-    // Write RGB rows (with downsampling if needed)
     std::vector<uint8_t> rowBuf(outW * 3);
     for (Int32 y = 0; y < outH; y++)
     {
@@ -1136,8 +953,7 @@ BaseBitmap* Rasterizer::Flush()
         {
             if (m_ssFactor > 1)
             {
-                // Average m_ssFactor×m_ssFactor block
-                Int32 rSum = 0, gSum = 0, bSum = 0, aSum = 0, cnt = 0;
+                Int32 rSum = 0, gSum = 0, bSum = 0, cnt = 0;
                 for (Int32 sy = 0; sy < m_ssFactor; sy++)
                 {
                     for (Int32 sx = 0; sx < m_ssFactor; sx++)
@@ -1149,7 +965,6 @@ BaseBitmap* Rasterizer::Flush()
                         rSum += m_rgb[idx * 3 + 0];
                         gSum += m_rgb[idx * 3 + 1];
                         bSum += m_rgb[idx * 3 + 2];
-                        aSum += m_alpha[idx];
                         cnt++;
                     }
                 }
@@ -1171,7 +986,8 @@ BaseBitmap* Rasterizer::Flush()
         bm->SetPixelCnt(0, y, outW, rowBuf.data(), 3, COLORMODE::RGB, PIXELCNT::NONE);
     }
 
-    // Write alpha channel if requested (with downsampling)
+    // Alpha channel (straight alpha; coverage-derived, so edges fade
+    // smoothly instead of binary on/off).
     if (m_settings.useAlpha)
     {
         BaseBitmap* alphaBm = bm->AddChannel(true, true);

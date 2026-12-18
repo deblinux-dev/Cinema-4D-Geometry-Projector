@@ -24,6 +24,9 @@
     <ClCompile Include="..\generated\hxx\register.cpp">
       <Filter>generated\hxx</Filter>
     </ClCompile>
+    <ClCompile Include="..\source\aa_rasterizer.cpp">
+      <Filter>source</Filter>
+    </ClCompile>
     <ClCompile Include="..\source\geometry_collector.cpp">
       <Filter>source</Filter>
     </ClCompile>
@@ -52,6 +55,9 @@
     </ClInclude>
     <ClInclude Include="..\res\description\Xprojectionshader.h">
       <Filter>res\description</Filter>
+    </ClInclude>
+    <ClInclude Include="..\source\aa_rasterizer.h">
+      <Filter>source</Filter>
     </ClInclude>
     <ClInclude Include="..\source\geometry_collector.h">
       <Filter>source</Filter>

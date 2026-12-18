@@ -118,6 +118,7 @@
   <ItemGroup>
     <ClCompile Include="..\generated\hxx\interface_registration.cpp" />
     <ClCompile Include="..\generated\hxx\register.cpp" />
+    <ClCompile Include="..\source\aa_rasterizer.cpp" />
     <ClCompile Include="..\source\geometry_collector.cpp" />
     <ClCompile Include="..\source\geometry_projector.cpp" />
     <ClCompile Include="..\source\main.cpp" />
@@ -131,6 +132,7 @@
     <ClInclude Include="..\res\description\Ogeometryprojector.h" />
     <ClInclude Include="..\res\description\Tprojectionsettings.h" />
     <ClInclude Include="..\res\description\Xprojectionshader.h" />
+    <ClInclude Include="..\source\aa_rasterizer.h" />
     <ClInclude Include="..\source\geometry_collector.h" />
     <ClInclude Include="..\source\geometry_projector.h" />
     <ClInclude Include="..\source\projection_cache.h" />
