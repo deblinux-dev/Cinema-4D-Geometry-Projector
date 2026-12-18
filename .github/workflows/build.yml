@@ -3,9 +3,44 @@ name: Build Plugin
 on:
   push:
     branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
 
 jobs:
+  # Rasterizer unit tests run FIRST and block the plugin build.
+  # The AA core is pure C++ (no Cinema 4D SDK needed), so it is verified on
+  # a plain Linux runner against:
+  #   - closed-form exact pixel coverage,
+  #   - the vendored stb_truetype v2 rasterizer (reference implementation),
+  #   - mass conservation / seam / hole / thin-line invariants.
+  tests:
+    name: AA rasterizer tests
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout repo
+      uses: actions/checkout@v4
+
+    - name: Run tests (optimized build)
+      run: |
+        g++ -O2 -std=c++17 -Wall -Wextra \
+          plugins/geometry_projection/source/aa_rasterizer.cpp \
+          tests/test_aa_rasterizer.cpp \
+          -I plugins/geometry_projection/source \
+          -o test_aa
+        ./test_aa
+
+    - name: Run tests (ASan + UBSan)
+      run: |
+        g++ -O1 -g -std=c++17 -fsanitize=address,undefined -fno-sanitize-recover=all \
+          plugins/geometry_projection/source/aa_rasterizer.cpp \
+          tests/test_aa_rasterizer.cpp \
+          -I plugins/geometry_projection/source \
+          -o test_aa_san
+        ./test_aa_san
+
   build:
+    name: Build plugin (Win64)
+    needs: tests
     runs-on: windows-latest
 
     steps:
@@ -19,7 +54,7 @@ jobs:
       shell: powershell
       run: |
         $RootDir = "${{ github.workspace }}"
-        
+
         # 1. ОЧИСТКА ОТ КИРИЛЛИЦЫ
         # Source Processor (Python) упадет, если увидит русские буквы. Вырезаем их.
         Write-Host "Sanitizing source files to ASCII..."
@@ -34,24 +69,24 @@ jobs:
         # Это создаст те самые system1.hxx и прочие файлы
         $pyExe = Join-Path $RootDir "frameworks\settings\sourceprocessor\Python36\python.exe"
         $pyScript = Join-Path $RootDir "frameworks\settings\sourceprocessor\sourceprocessor.py"
-        
+
         $fws = @("core.framework", "cinema.framework", "mesh_misc.framework")
         foreach ($fw in $fws) {
             $path = Join-Path $RootDir "frameworks\$fw"
             Write-Host "Processing $fw..."
             & $pyExe $pyScript $path
         }
-      
+
 
     - name: Build Plugin
       shell: powershell
       run: |
         $RootDir = "${{ github.workspace }}"
         $env:MAXON_ROOTDIR = $RootDir
-        
+
         # Находим vcxproj
         $vcxPath = Get-ChildItem -Path "plugins" -Filter "*.vcxproj" -Recurse | Select-Object -First 1 -ExpandProperty FullName
-        
+
         # Подавляем все новые варнинги VS 2022, чтобы они не стопили билд
         $env:CL = "/wd5220 /wd5219 /wd4003 /wd4834 /wd4477 /wd5204 /wd5267 /wd4244 /wd4267"
 
